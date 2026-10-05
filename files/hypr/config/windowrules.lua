@@ -99,6 +99,10 @@ local floatApps = {
 }
 for _, m in ipairs(floatApps) do hl.window_rule({ match = m, float = true }) end
 
+-- alcove popups: small Emacs frames for coding agents, titled "alcove · PROJECT".
+-- Rule regexes must match the whole title.
+hl.window_rule({ match = { class = "^([Ee]macs)$", title = "^alcove · .*$" }, float = true, center = true })
+
 -- Float Common Modals
 local modalMatches = {
     { title = "^(Open|Authentication Required|Add Folder to Workspace|Choose Files|Save As|Confirm to replace files|File Operation Progress)$" },
