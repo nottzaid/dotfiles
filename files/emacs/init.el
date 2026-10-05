@@ -336,7 +336,7 @@
 ;; alcove: a popup for coding agents (OpenCode, Claude Code, Codex, Cline).
 ;; Update with M-x package-vc-upgrade RET alcove.
 (use-package alcove
-  :vc (:url "https://github.com/nottzaid/alcove")
+  :vc (:url "https://github.com/nottzaid/alcove" :rev :newest)
   :bind (("C-c o" . alcove)
          ("C-c h" . alcove-toggle)
          ("C-c r" . alcove-resume)))
