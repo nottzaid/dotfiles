@@ -148,11 +148,12 @@ hl.bind(mainMod .. " + mouse_up",   hl.dsp.exec_cmd(worldCall .. "focus m-1"))
 hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd(worldCall .. "send"))
 hl.bind(mainMod .. " + S",         hl.dsp.exec_cmd(worldCall .. "toggle"))
 
--- Gaming workspace: the named one the game window rules fill. It has no
--- number, so the workspace keys and the bar never reach it. Super+G goes there
--- and, pressed again, back to the workspace it left (Hyprland's previous one
--- when you arrived another way, such as a game opening); Super+Shift+G sends
--- the focused window there, or back, without following it.
+-- Gaming workspace & maximal-minimalism gaming mode:
+-- Super+G enters `name:gaming` and activates `~/.local/bin/gaming-mode on`
+-- (strips TV VRAM, noctalia, kitty GUI, compositor effects, background services,
+-- freezes + pages out idle apps, and enables performance governor + scx_bpfland).
+-- Pressing Super+G again on `name:gaming` restores everything cleanly and
+-- returns to the workspace it left.
 local gamingWorkspace = "name:gaming"
 local gamingHome = nil -- selector of the workspace Super+G left
 
@@ -171,13 +172,17 @@ local function focusWorkspace(selector)
     hl.dispatch(hl.dsp.focus({ workspace = selector }))
 end
 
+local gamingMode = (os.getenv("HOME") or "") .. "/.local/bin/gaming-mode"
+
 hl.bind(mainMod .. " + G", function()
     local shown = shownWorkspace()
     if shown and shown.name == "gaming" then
         focusWorkspace(gamingHome or "previous")
+        hl.exec_cmd(gamingMode .. " off")
     else
         gamingHome = shown and selectorOf(shown) or nil
         focusWorkspace(gamingWorkspace)
+        hl.exec_cmd(gamingMode .. " on")
     end
 end)
 

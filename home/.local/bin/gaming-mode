@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Maximal-minimalism CachyOS gaming mode for Hyprland (Super+G).
+
+While active, strips every non-game consumer of VRAM, RAM, swap, and CPU:
+  1. Disconnects 4K TV (HDMI-A-2) via display-mode off (unless mirroring or
+     carrying audio, or --keep-monitors): frees ~150-200 MiB VRAM.
+  2. Stops noctalia shell/bar/wallpaper daemon: frees ~193 MiB VRAM + ~190 MiB RAM.
+  3. Closes kitty GUI windows cleanly via SIGTERM (zmx_sync.py preserves all
+     zmx sessions and layout): frees ~100 MiB VRAM + ~210 MiB RAM.
+  4. Strips Hyprland compositor animations, borders, blur, shadows, rounding,
+     and enforces VFR + direct scanout.
+  5. Stops non-essential user systemd services (flameshot, senzad,
+     angryhermit-phone, emacs, at-spi-dbus-bus, xdg-desktop-portal-gtk).
+  6. Freezes (SIGSTOP) and pages out (MADV_PAGEOUT via gaming-mode-helper)
+     every remaining non-essential user process (browsers, opencode, editors,
+     hc-*, background agents, etc.).
+  7. Activates root kernel levers via /usr/local/libexec/gaming-mode-helper:
+     CPU performance governor, drop_caches + compact_memory,
+     vm.swappiness=1, vm.vfs_cache_pressure=200, scx_bpfland.
+
+On `gaming-mode off`, reverses every recorded action cleanly in safe order.
+
+Usage:
+  gaming-mode on [--exempt-pid PID ...] [--keep-monitors] [--keep-kitty]
+  gaming-mode off
+  gaming-mode toggle [flags for `on`]
+  gaming-mode status
+
+Environment:
+  GAMING_MODE_EXEMPT_PIDS   Comma/space-separated PIDs whose ancestor chain and
+                            descendant subtree are never frozen or paged out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "gaming-mode"
+LOCK_FILE = RUNTIME_DIR / "lock"
+STATE_FILE = RUNTIME_DIR / "state.json"
+
+HELPER = "/usr/local/libexec/gaming-mode-helper"
+DISPLAY_MODE = str(Path.home() / ".local/bin/display-mode")
+KITTY_ZMX = str(Path.home() / ".local/bin/kitty-zmx")
+
+STOPPABLE_SERVICES = [
+    "flameshot.service",
+    "senzad.service",
+    "angryhermit-phone.service",
+    "emacs.service",
+    "at-spi-dbus-bus.service",
+    "xdg-desktop-portal-gtk.service",
+    "xdg-desktop-portal-hyprland.service",
+    "xdg-desktop-portal.service",
+    "xdg-document-portal.service",
+    "xdg-permission-store.service",
+    "dconf.service",
+]
+
+# Session-critical processes that must NEVER be stopped or paged out.
+CORE_COMMS = {
+    "systemd",
+    "Hyprland",
+    "hyprland",
+    "Xwayland",
+    "dbus-broker",
+    "dbus-broker-lau",
+    "dbus-daemon",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "xdg-desktop-por",
+    "xdg-document-po",
+    "xdg-permission-",
+    "gnome-keyring-d",
+    "polkit-gnome-au",
+    "polkit-kde-auth",
+    "uwsm",
+    "zmx",
+    "dconf-service",
+    "ssh-agent",
+    "gpg-agent",
+    "scx_bpfland",
+}
+
+# Game / Proton / Steam runtime processes (kept live; steamwebhelper is NOT in here).
+GAME_KEYWORDS = (
+    "milesmorales",
+    "wineserver",
+    "wine64",
+    "wine-preloader",
+    "wine64-preloader",
+    "proton",
+    "gamescope",
+    "pressure-vessel",
+    "srt-bwrap",
+    "pv-adverb",
+    "reaper",
+    "steam_app_",
+    "gamemoded",
+    "mangohud",
+    "steam-runtime",
+)
+
+
+def run(cmd: list[str], check: bool = False, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 1, "", str(e))
+
+
+def hypr_json(subcmd: str) -> Any:
+    res = run(["hyprctl", "-j", subcmd], timeout=3.0)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def proc_table() -> dict[int, dict[str, Any]]:
+    """Snapshot /proc for all processes owned by current UID."""
+    uid = os.getuid()
+    procs: dict[int, dict[str, Any]] = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            st = os.stat(entry.path)
+            if st.st_uid != uid:
+                continue
+            stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_txt.rfind(")")
+            lparen = stat_txt.find("(")
+            if lparen < 0 or rparen < 0:
+                continue
+            comm = stat_txt[lparen + 1 : rparen]
+            fields = stat_txt[rparen + 2 :].split()
+            state = fields[0]
+            ppid = int(fields[1])
+            starttime = int(fields[19])
+            raw_cmd = Path(entry.path, "cmdline").read_bytes()
+            cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            procs[pid] = {
+                "pid": pid,
+                "ppid": ppid,
+                "comm": comm,
+                "state": state,
+                "starttime": starttime,
+                "cmdline": cmdline,
+            }
+        except (OSError, IndexError, ValueError):
+            continue
+    return procs
+
+
+def ancestors_and_descendants(procs: dict[int, dict[str, Any]], seeds: set[int]) -> set[int]:
+    children: dict[int, list[int]] = {}
+    for pid, info in procs.items():
+        children.setdefault(info["ppid"], []).append(pid)
+
+    result: set[int] = set()
+    # Ancestors
+    for s in list(seeds):
+        cur = s
+        while cur > 1 and cur not in result:
+            result.add(cur)
+            info = procs.get(cur)
+            if not info:
+                break
+            cur = info["ppid"]
+    # Descendants
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        result.add(cur)
+        for ch in children.get(cur, ()):
+            if ch not in result:
+                result.add(ch)
+                stack.append(ch)
+    return result
+
+
+def tv_audio_active() -> bool:
+    """Return True if default audio sink is on NVIDIA HDMI."""
+    res = run(["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"], timeout=2.0)
+    if res.returncode != 0:
+        return False
+    low = res.stdout.lower()
+    return ("gp106" in low or "nvidia" in low or "hdmi" in low) and "analog" not in low
+
+
+def wait_exit(pids: list[int], timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    alive = set(pids)
+    while alive and time.monotonic() < deadline:
+        for p in list(alive):
+            if not os.path.exists(f"/proc/{p}"):
+                alive.discard(p)
+        if alive:
+            time.sleep(0.05)
+
+
+def collect_exempt_pids(cli_pids: list[int]) -> set[int]:
+    exempt: set[int] = set(cli_pids)
+    env_val = os.environ.get("GAMING_MODE_EXEMPT_PIDS", "").strip()
+    if env_val:
+        for tok in env_val.replace(",", " ").split():
+            if tok.isdigit():
+                exempt.add(int(tok))
+    return exempt
+
+
+def parse_nvidia_vram() -> str:
+    res = run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader"], timeout=2.0)
+    return res.stdout.strip() if res.returncode == 0 else "n/a"
+
+
+def parse_mem_available_mib() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 0
+
+
+def cmd_on(args: argparse.Namespace) -> int:
+    if STATE_FILE.exists():
+        print("gaming-mode: already on")
+        return 0
+
+    state: dict[str, Any] = {
+        "active": True,
+        "started_at": time.time(),
+        "tv_disconnected": False,
+        "noctalia_stopped": False,
+        "kitty_workspaces": [],
+        "hypr_tweaked": False,
+        "stopped_services": [],
+        "frozen_procs": [],  # list of [pid, starttime, comm]
+        "helper_active": False,
+        "exempt_pids": sorted(collect_exempt_pids(args.exempt_pid)),
+    }
+
+    # Persist initial marker immediately so partial failures can always be undone by `off`.
+    def save_state() -> None:
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(STATE_FILE)
+
+    save_state()
+
+    # 1. Stop noctalia first (frees 4K/1080p wallpaper/bar layer surfaces BEFORE TV disconnect).
+    procs = proc_table()
+    noct_pids = [p for p, i in procs.items() if i["comm"] == "noctalia"]
+    if noct_pids:
+        state["noctalia_stopped"] = True
+        save_state()
+        for p in noct_pids:
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+        wait_exit(noct_pids, timeout=2.0)
+
+    # 2. Disconnect 4K TV (HDMI-A-2) if extended, not carrying audio, and not kept.
+    if not args.keep_monitors and os.path.exists(DISPLAY_MODE):
+        dm_status = run([DISPLAY_MODE, "status"], timeout=3.0).stdout.strip()
+        if dm_status == "extended" and not tv_audio_active():
+            res = run([DISPLAY_MODE, "off"], timeout=5.0)
+            if res.returncode == 0:
+                state["tv_disconnected"] = True
+                save_state()
+
+    # 3. Close kitty GUI (zmx_sync.py writes session file and keeps all zmx sessions).
+    if not args.keep_kitty:
+        procs = proc_table()
+        kitty_pids = [p for p, i in procs.items() if i["comm"] == "kitty"]
+        if kitty_pids:
+            clients = hypr_json("clients") or []
+            seen_ws: list[str] = []
+            for c in clients:
+                if c.get("class") == "kitty":
+                    ws = c.get("workspace", {})
+                    ws_id = ws.get("id", 0)
+                    ws_name = ws.get("name", "")
+                    if ws_name == "gaming":
+                        continue
+                    sel = str(ws_id) if isinstance(ws_id, int) and ws_id > 0 else f"name:{ws_name}"
+                    if sel and sel not in seen_ws:
+                        seen_ws.append(sel)
+            if not seen_ws:
+                seen_ws = ["1"]
+            state["kitty_workspaces"] = seen_ws
+            save_state()
+            for p in kitty_pids:
+                try:
+                    os.kill(p, signal.SIGTERM)
+                except OSError:
+                    pass
+            wait_exit(kitty_pids, timeout=2.0)
+
+    # 4. Strip Hyprland compositor effects & enforce VFR + direct scanout (hyprlua syntax).
+    lua_cfg = (
+        "hl.config({"
+        " animations = { enabled = false },"
+        " decoration = { blur = { enabled = false }, shadow = { enabled = false }, rounding = 0 },"
+        " general = { border_size = 0, gaps_in = 0, gaps_out = 0 },"
+        " misc = { vfr = true },"
+        " render = { direct_scanout = 2 }"
+        " })"
+    )
+    res = run(["hyprctl", "eval", lua_cfg], timeout=3.0)
+    if res.returncode == 0 and "error" not in res.stdout.lower():
+        state["hypr_tweaked"] = True
+        save_state()
+
+    # 5. Stop non-essential user systemd services that are currently active.
+    active_svcs: list[str] = []
+    for svc in STOPPABLE_SERVICES:
+        r = run(["systemctl", "--user", "is-active", "--quiet", svc], timeout=2.0)
+        if r.returncode == 0:
+            active_svcs.append(svc)
+    if active_svcs:
+        run(["systemctl", "--user", "stop", *active_svcs], timeout=8.0)
+        state["stopped_services"] = active_svcs
+        save_state()
+
+    # 6. Freeze (SIGSTOP) & page out (MADV_PAGEOUT) all remaining non-essential user procs.
+    procs = proc_table()
+    protected_seeds: set[int] = {os.getpid()}
+    protected_seeds.update(collect_exempt_pids(args.exempt_pid))
+
+    # Protect any game window on workspace `name:gaming`.
+    clients = hypr_json("clients") or []
+    for c in clients:
+        if c.get("workspace", {}).get("name") == "gaming" and c.get("class") != "kitty":
+            pid = c.get("pid")
+            if isinstance(pid, int) and pid > 1:
+                protected_seeds.add(pid)
+
+    # Protect core desktop/audio daemons and active game/Wine/Proton/Steam processes.
+    for pid, info in procs.items():
+        comm = info["comm"]
+        low_cmd = info["cmdline"].lower()
+        low_comm = comm.lower()
+        if comm in CORE_COMMS:
+            protected_seeds.add(pid)
+            continue
+        # Protect steam main process (not steamwebhelper) and all game/wine/proton processes.
+        if low_comm == "steam" or any(kw in low_cmd or kw in low_comm for kw in GAME_KEYWORDS):
+            if "steamwebhelper" not in low_cmd and "steamwebhelper" not in low_comm:
+                protected_seeds.add(pid)
+
+    # Keep `protected` tight:
+    # - Exempt PIDs and active games protect BOTH ancestors and descendants.
+    # - `CORE_COMMS` (like `systemd` and `zmx`) protect only themselves (NOT all their descendants,
+    #   otherwise `systemd --user` and `zmx` would exempt every user app and shell!).
+    explicit_tree_seeds: set[int] = {os.getpid()}
+    explicit_tree_seeds.update(collect_exempt_pids(args.exempt_pid))
+    for c in clients:
+        if c.get("workspace", {}).get("name") == "gaming" and c.get("class") != "kitty":
+            pid = c.get("pid")
+            if isinstance(pid, int) and pid > 1:
+                explicit_tree_seeds.add(pid)
+    for pid, info in procs.items():
+        low_cmd = info["cmdline"].lower()
+        low_comm = info["comm"].lower()
+        if low_comm == "steam" or any(kw in low_cmd or kw in low_comm for kw in GAME_KEYWORDS):
+            if "steamwebhelper" not in low_cmd and "steamwebhelper" not in low_comm:
+                explicit_tree_seeds.add(pid)
+
+    protected = set(protected_seeds)
+    protected.update(ancestors_and_descendants(procs, explicit_tree_seeds))
+    # Also protect direct children of Hyprland only if they are Xwayland (already in CORE_COMMS).
+    # If --keep-kitty, protect kitty and its kitten watchers.
+    if args.keep_kitty:
+        k_seeds = {p for p, i in procs.items() if i["comm"] == "kitty"}
+        protected.update(ancestors_and_descendants(procs, k_seeds))
+
+    to_freeze: list[tuple[int, int, str]] = []
+    for pid, info in procs.items():
+        if pid in protected:
+            continue
+        if not info["cmdline"]:
+            continue
+        if info["state"] in ("Z", "X", "T", "t"):
+            continue
+        to_freeze.append((pid, info["starttime"], info["comm"]))
+
+    frozen: list[list[Any]] = []
+    for pid, stime, comm in to_freeze:
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            frozen.append([pid, stime, comm])
+        except OSError:
+            pass
+    state["frozen_procs"] = frozen
+    save_state()
+
+    # Page out frozen processes into zram via root helper (requires CAP_SYS_NICE).
+    reclaimed_kb = 0
+    if frozen and os.path.exists(HELPER):
+        res = run(["sudo", "-n", HELPER, "pageout", *[str(x[0]) for x in frozen]], timeout=15.0)
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            reclaimed_kb = int(res.stdout.strip())
+
+    # 7. Root kernel levers (CPU performance gov, drop_caches, compact, VM sysctls, scx_bpfland).
+    if os.path.exists(HELPER):
+        res = run(["sudo", "-n", HELPER, "on"], timeout=15.0)
+        if res.returncode == 0:
+            state["helper_active"] = True
+            save_state()
+
+    print(
+        f"gaming-mode: ON | tv_off={state['tv_disconnected']} noctalia_off={state['noctalia_stopped']} "
+        f"kitty_off={bool(state['kitty_workspaces'])} svcs_stopped={len(state['stopped_services'])} "
+        f"frozen={len(frozen)} paged_out={reclaimed_kb // 1024}MiB "
+        f"| VRAM={parse_nvidia_vram()} MemAvail={parse_mem_available_mib()}MiB"
+    )
+    return 0
+
+
+def cmd_off() -> int:
+    if not STATE_FILE.exists():
+        # Still make sure root helper isn't stuck on.
+        if os.path.exists("/run/gaming-mode-helper.state") and os.path.exists(HELPER):
+            run(["sudo", "-n", HELPER, "off"], timeout=10.0)
+        print("gaming-mode: already off")
+        return 0
+
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        state = {}
+
+    # 1. Restore root kernel levers first (or anytime).
+    if state.get("helper_active") or os.path.exists("/run/gaming-mode-helper.state"):
+        if os.path.exists(HELPER):
+            run(["sudo", "-n", HELPER, "off"], timeout=10.0)
+
+    # 2. Reload Hyprland config BEFORE reconnecting TV so HDMI-A-2 hotplug creates a fresh Wayland output.
+    if state.get("hypr_tweaked"):
+        run(["hyprctl", "reload"], timeout=5.0)
+
+    # 3. Reconnect 4K TV if we disconnected it.
+    if state.get("tv_disconnected") and os.path.exists(DISPLAY_MODE):
+        run([DISPLAY_MODE, "on"], timeout=10.0)
+
+    # Restore animations & borders AFTER TV hotplug/reload completes.
+    if state.get("hypr_tweaked"):
+        run([
+            "hyprctl", "eval",
+            "hl.config({ animations = { enabled = true }, general = { border_size = 2 } })",
+        ], timeout=3.0)
+
+    # 4. Restart noctalia AFTER TV is back so bars/wallpapers attach to both outputs.
+    if state.get("noctalia_stopped"):
+        procs = proc_table()
+        if not any(i["comm"] == "noctalia" for i in procs.values()):
+            run(["hyprctl", "eval", 'hl.exec_cmd("/usr/bin/noctalia")'], timeout=3.0)
+
+    # 5. Resume frozen processes (verifying starttime so recycled PIDs are never touched).
+    procs = proc_table()
+    resumed = 0
+    for item in state.get("frozen_procs", []):
+        if len(item) < 2:
+            continue
+        pid, stime = int(item[0]), int(item[1])
+        info = procs.get(pid)
+        if info and info["starttime"] == stime:
+            try:
+                os.kill(pid, signal.SIGCONT)
+                resumed += 1
+            except OSError:
+                pass
+
+    # 6. Restart stopped user systemd services.
+    svcs = state.get("stopped_services", [])
+    if svcs:
+        run(["systemctl", "--user", "start", *svcs], timeout=10.0)
+
+    # 7. Reattach kitty-zmx on its saved workspace(s).
+    kitty_ws = state.get("kitty_workspaces", [])
+    if kitty_ws and os.path.exists(KITTY_ZMX):
+        for ws in kitty_ws:
+            lua_cmd = f'hl.dispatch(hl.dsp.exec_cmd("[workspace {ws} silent] {KITTY_ZMX}"))'
+            run(["hyprctl", "eval", lua_cmd], timeout=3.0)
+            time.sleep(0.15)
+
+    STATE_FILE.unlink(missing_ok=True)
+    print(
+        f"gaming-mode: OFF | tv_restored={state.get('tv_disconnected', False)} "
+        f"noctalia_restored={state.get('noctalia_stopped', False)} "
+        f"kitty_restored={kitty_ws} svcs_started={len(svcs)} resumed={resumed}"
+    )
+    return 0
+
+
+def cmd_status() -> int:
+    if not STATE_FILE.exists():
+        print(f"gaming-mode: off | VRAM={parse_nvidia_vram()} | MemAvail={parse_mem_available_mib()}MiB")
+        return 0
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        print("gaming-mode: on (corrupt state)")
+        return 0
+    print(
+        f"gaming-mode: on | tv_off={state.get('tv_disconnected')} noctalia_off={state.get('noctalia_stopped')} "
+        f"kitty_off={bool(state.get('kitty_workspaces'))} svcs_stopped={len(state.get('stopped_services', []))} "
+        f"frozen={len(state.get('frozen_procs', []))} helper={state.get('helper_active')} "
+        f"| VRAM={parse_nvidia_vram()} | MemAvail={parse_mem_available_mib()}MiB"
+    )
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="gaming-mode")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    for name in ("on", "toggle"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--exempt-pid", type=int, action="append", default=[])
+        sp.add_argument("--keep-monitors", action="store_true")
+        sp.add_argument("--keep-kitty", action="store_true")
+
+    sub.add_parser("off")
+    sub.add_parser("status")
+
+    args = p.parse_args()
+    if args.cmd == "status":
+        return cmd_status()
+
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if args.cmd == "on":
+            return cmd_on(args)
+        if args.cmd == "off":
+            return cmd_off()
+        if args.cmd == "toggle":
+            if STATE_FILE.exists():
+                return cmd_off()
+            return cmd_on(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

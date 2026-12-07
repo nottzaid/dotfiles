@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Root helper for ~/.local/bin/gaming-mode.
+# Installed to /usr/local/libexec/gaming-mode-helper (root:root 0755) and
+# permitted via /etc/sudoers.d/gaming-mode without a password.
+#
+# Maximal-minimalism kernel + system-service + zram-writeback levers:
+#   gaming-mode-helper on              CPU performance gov, drop_caches, compact_memory,
+#                                      vm.swappiness=1, vm.vfs_cache_pressure=200,
+#                                      vm.stat_interval=30, stop non-essential root services,
+#                                      flush zram0 to SSD backing_dev (0 MiB zram RAM!),
+#                                      start scx_bpfland (if sched_ext is disabled)
+#   gaming-mode-helper off             Restore saved governor, sysctls, stopped root services,
+#                                      and stop scx_bpfland if started by this helper
+#   gaming-mode-helper pageout PID...  MADV_PAGEOUT anonymous/file mappings of frozen
+#                                      processes owned strictly by SUDO_UID
+#   gaming-mode-helper status          Print active helper state
+set -euo pipefail
+
+STATE="/run/gaming-mode-helper.state"
+SCX_UNIT="gaming-mode-scx"
+ZRAM_BACKING_DIR="/var/lib/gaming-mode-swap"
+ZRAM_BACKING_IMG="$ZRAM_BACKING_DIR/zram-backing.img"
+
+STOPPABLE_ROOT_SERVICES=(
+    ananicy-cpp.service
+    tailscaled.service
+    avahi-daemon.service
+    nix-daemon.service
+    accounts-daemon.service
+    power-profiles-daemon.service
+    udisks2.service
+    upower.service
+    sshd.service
+    systemd-timesyncd.service
+)
+
+action="${1:-}"
+shift || true
+
+set_governor() {
+    local gov="$1"
+    for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [[ -w "$f" ]] && printf '%s\n' "$gov" >"$f" 2>/dev/null || true
+    done
+}
+
+flush_zram_to_ssd() {
+    # If zram0 has a backing_dev attached, mark all existing compressed desktop pages
+    # as idle and write them back to SSD so zram0 occupies ~0 MiB of physical RAM
+    # before the game starts (while new game spill still gets fast in-RAM zram0!).
+    local bd
+    bd="$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
+    if [[ "$bd" == "none" && -f "$ZRAM_BACKING_IMG" ]]; then
+        # Attach backing_dev on the fly if plenty of free RAM exists to drain zram0 safely.
+        local avail_kb swap_used_kb
+        avail_kb="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+        swap_used_kb="$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{print t-f}' /proc/meminfo)"
+        if (( avail_kb > swap_used_kb + 1048576 )); then
+            local disksize loopdev
+            disksize="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+            loopdev="$(losetup -j "$ZRAM_BACKING_IMG" | cut -d: -f1 | head -n1)"
+            [[ -n "$loopdev" ]] || loopdev="$(losetup -f --show "$ZRAM_BACKING_IMG" 2>/dev/null || true)"
+            if [[ -n "$loopdev" && "$disksize" -gt 0 ]]; then
+                if swapoff /dev/zram0 2>/dev/null; then
+                    echo 1 >/sys/block/zram0/reset 2>/dev/null || true
+                    echo "$loopdev" >/sys/block/zram0/backing_dev 2>/dev/null || true
+                    echo zstd >/sys/block/zram0/comp_algorithm 2>/dev/null || true
+                    echo "$disksize" >/sys/block/zram0/disksize 2>/dev/null || true
+                    mkswap -q /dev/zram0 2>/dev/null || true
+                    swapon -p 100 /dev/zram0 2>/dev/null || true
+                    bd="$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
+                fi
+            fi
+        fi
+    fi
+    if [[ "$bd" != "none" ]]; then
+        echo all >/sys/block/zram0/idle 2>/dev/null || true
+        echo idle >/sys/block/zram0/writeback 2>/dev/null || true
+        echo 1 >/sys/block/zram0/compact 2>/dev/null || true
+    fi
+}
+
+case "$action" in
+on)
+    if [[ ! -f "$STATE" ]]; then
+        orig_gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo schedutil)"
+        orig_swap="$(sysctl -n vm.swappiness 2>/dev/null || echo 100)"
+        orig_vfs="$(sysctl -n vm.vfs_cache_pressure 2>/dev/null || echo 50)"
+        orig_stat="$(sysctl -n vm.stat_interval 2>/dev/null || echo 1)"
+        started_scx=0
+        stopped_root_svcs=""
+    else
+        # shellcheck disable=SC1090
+        source "$STATE"
+    fi
+
+    # Stop non-essential root daemons (eliminates CPU wakeups + frees RSS).
+    if [[ -z "${stopped_root_svcs:-}" ]]; then
+        active_svcs=()
+        for svc in "${STOPPABLE_ROOT_SERVICES[@]}"; do
+            if systemctl is-active --quiet "$svc" 2>/dev/null; then
+                active_svcs+=("$svc")
+            fi
+        done
+        if (( ${#active_svcs[@]} > 0 )); then
+            systemctl stop "${active_svcs[@]}" 2>/dev/null || true
+            stopped_root_svcs="${active_svcs[*]}"
+        fi
+    fi
+
+    set_governor performance
+    flush_zram_to_ssd
+    sync
+    printf '3\n' >/proc/sys/vm/drop_caches 2>/dev/null || true
+    printf '1\n' >/proc/sys/vm/compact_memory 2>/dev/null || true
+    /usr/bin/sysctl -q -w vm.swappiness=1 vm.vfs_cache_pressure=200 vm.stat_interval=30 2>/dev/null || true
+
+    if [[ "${started_scx:-0}" == 0 && -x /usr/bin/scx_bpfland ]]; then
+        if [[ "$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo unavailable)" == disabled ]]; then
+            systemctl stop "$SCX_UNIT" 2>/dev/null || true
+            systemctl reset-failed "$SCX_UNIT" 2>/dev/null || true
+            if systemd-run --quiet --unit="$SCX_UNIT" --collect -p KillSignal=SIGINT /usr/bin/scx_bpfland; then
+                started_scx=1
+            fi
+        fi
+    fi
+
+    umask 022
+    cat >"$STATE" <<EOF
+orig_gov=${orig_gov:-schedutil}
+orig_swap=${orig_swap:-100}
+orig_vfs=${orig_vfs:-50}
+orig_stat=${orig_stat:-1}
+started_scx=${started_scx:-0}
+stopped_root_svcs='${stopped_root_svcs:-}'
+EOF
+    ;;
+
+off)
+    orig_gov=schedutil
+    orig_swap=100
+    orig_vfs=50
+    orig_stat=1
+    started_scx=0
+    stopped_root_svcs=""
+    if [[ -f "$STATE" ]]; then
+        # shellcheck disable=SC1090
+        source "$STATE"
+    fi
+
+    if [[ "${started_scx:-0}" == 1 ]]; then
+        systemctl stop "$SCX_UNIT" 2>/dev/null || true
+        systemctl reset-failed "$SCX_UNIT" 2>/dev/null || true
+    fi
+
+    set_governor "${orig_gov:-schedutil}"
+
+    if ! systemctl is-active --quiet miles-session.service 2>/dev/null; then
+        /usr/bin/sysctl -q -w \
+            "vm.swappiness=${orig_swap:-100}" \
+            "vm.vfs_cache_pressure=${orig_vfs:-50}" \
+            "vm.stat_interval=${orig_stat:-1}" 2>/dev/null || true
+    else
+        /usr/bin/sysctl -q -w "vm.stat_interval=${orig_stat:-1}" 2>/dev/null || true
+    fi
+
+    if [[ -n "${stopped_root_svcs:-}" ]]; then
+        # shellcheck disable=SC2086
+        systemctl start $stopped_root_svcs 2>/dev/null || true
+    fi
+
+    rm -f "$STATE"
+    ;;
+
+pageout)
+    [[ $# -gt 0 ]] || exit 0
+    uid="${SUDO_UID:-}"
+    [[ "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 ]] || {
+        echo "gaming-mode-helper: pageout requires non-root SUDO_UID" >&2
+        exit 2
+    }
+    exec /usr/bin/python3 -I - "$uid" "$@" <<'PY'
+import ctypes, os, sys
+
+target_uid = int(sys.argv[1])
+pids = [int(a) for a in sys.argv[2:] if a.isdigit()]
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+SYS_pidfd_open = 434
+SYS_process_madvise = 440
+MADV_PAGEOUT = 21
+UIO_MAXIOV = 1024
+
+class Iovec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+total_reclaimed_kb = 0
+for pid in pids:
+    pdir = f"/proc/{pid}"
+    try:
+        st = os.stat(pdir)
+    except OSError:
+        continue
+    if st.st_uid != target_uid:
+        continue
+    vecs = []
+    try:
+        with open(f"{pdir}/maps", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split(None, 5)
+                if len(parts) < 2:
+                    continue
+                rng, perms = parts[0], parts[1]
+                if "r" not in perms or "s" in perms:
+                    continue
+                if len(parts) >= 6:
+                    path = parts[5].strip()
+                    if path.startswith("[vvar") or path.startswith("[vdso") or path.startswith("[vsyscall") or path.startswith("/dev/"):
+                        continue
+                lo_s, hi_s = rng.split("-", 1)
+                lo, hi = int(lo_s, 16), int(hi_s, 16)
+                if hi > lo:
+                    vecs.append((lo, hi - lo))
+    except OSError:
+        continue
+    if not vecs:
+        continue
+    pfd = libc.syscall(SYS_pidfd_open, pid, 0)
+    if pfd < 0:
+        continue
+    try:
+        for i in range(0, len(vecs), UIO_MAXIOV):
+            chunk = vecs[i : i + UIO_MAXIOV]
+            arr = (Iovec * len(chunk))(*[Iovec(a, l) for a, l in chunk])
+            ret = libc.syscall(SYS_process_madvise, pfd, arr, len(chunk), MADV_PAGEOUT, 0)
+            if ret > 0:
+                total_reclaimed_kb += ret // 1024
+    finally:
+        os.close(pfd)
+print(total_reclaimed_kb)
+PY
+    ;;
+
+status)
+    if [[ -f "$STATE" ]]; then
+        cat "$STATE"
+    else
+        echo "off"
+    fi
+    ;;
+
+*)
+    echo "usage: gaming-mode-helper on|off|pageout PID...|status" >&2
+    exit 2
+    ;;
+esac
