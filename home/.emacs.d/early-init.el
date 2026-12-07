@@ -1,9 +1,13 @@
 ;;; early-init.el --- Early Initialization -*- lexical-binding: t; -*-
+
 ;;; Commentary:
-;; This file is loaded before init.el and package initialization
+;; Loaded before init.el, frame creation, and package initialization.
 
 ;;; Code:
 
+(defconst my/emacs-state-root
+  (file-name-as-directory
+   (expand-file-name "emacs" (or (getenv "XDG_STATE_HOME") "~/.local/state"))))
 (defconst my/emacs-data-root
   (file-name-as-directory
    (expand-file-name "emacs" (or (getenv "XDG_DATA_HOME") "~/.local/share"))))
@@ -18,22 +22,18 @@
 (when (fboundp 'startup-redirect-eln-cache)
   (startup-redirect-eln-cache (expand-file-name "eln-cache" my/emacs-cache-root)))
 
-;; go-mode's optional Eglot/lsp-mode helpers are not declared to the compiler
-;; in the current upstream release.  Keep this one small mode on byte-code
-;; until upstream adds the declarations, avoiding misleading native warnings.
-(defvar native-comp-jit-compilation-deny-list)
-(with-eval-after-load 'comp
-  (add-to-list 'native-comp-jit-compilation-deny-list
-               "\\(?:^\\|/\\)go-mode\\.el\\'"))
+;; Suppress UI chrome before the initial frame is created to avoid flicker.
+(setq frame-inhibit-implied-resize t
+      default-frame-alist
+      (append '((menu-bar-lines . 0)
+                (tool-bar-lines . 0)
+                (vertical-scroll-bars . nil)
+                (horizontal-scroll-bars . nil)
+                (left-fringe . 0)
+                (right-fringe . 0))
+              default-frame-alist))
 
-;; Disable package.el initialization so use-package can control it
+;; Defer package initialization until init.el configures archives.
 (setq package-enable-at-startup nil)
-
-;; Pre-load Evil settings
-(setq evil-want-integration t
-      evil-want-keybinding nil
-      evil-want-C-u-scroll t
-      evil-want-C-i-jump t
-      evil-undo-system 'undo-tree)
 
 ;;; early-init.el ends here

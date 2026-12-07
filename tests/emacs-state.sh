@@ -28,12 +28,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$TEST_HOME/.emacs.d/lisp" "$PROJECT"
+mkdir -p "$TEST_HOME/.emacs.d" "$PROJECT"
 ln -s "$ROOT/home/.emacs.d/init.el" "$TEST_HOME/.emacs.d/init.el"
 ln -s "$ROOT/home/.emacs.d/early-init.el" "$TEST_HOME/.emacs.d/early-init.el"
-for file in "$ROOT"/home/.emacs.d/lisp/*.el; do
-    ln -s "$file" "$TEST_HOME/.emacs.d/lisp/${file##*/}"
-done
+if compgen -G "$ROOT/home/.emacs.d/lisp/*.el" >/dev/null; then
+    mkdir -p "$TEST_HOME/.emacs.d/lisp"
+    for file in "$ROOT"/home/.emacs.d/lisp/*.el; do
+        ln -s "$file" "$TEST_HOME/.emacs.d/lisp/${file##*/}"
+    done
+fi
 printf 'baseline\n' >"$PROJECT/sample.txt"
 
 HOME="$TEST_HOME" \
@@ -80,7 +83,6 @@ result="$(client --eval "
 state_root="$TEST_HOME/.local/state/emacs"
 [[ "$(stat -c %a "$state_root")" == 700 ]]
 [[ -n "$(find "$state_root/backups" -type f -print -quit)" ]]
-[[ -n "$(find "$state_root/undo-tree" -type f -print -quit)" ]]
 [[ "$(find "$PROJECT" -mindepth 1 -maxdepth 1 -printf '%f\n')" == sample.txt ]]
 
 if [[ -n "${DISPLAY:-}" ]]; then
