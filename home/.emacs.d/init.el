@@ -270,7 +270,6 @@
   :defer t)
 
 ;; alcove: a popup for coding agents (OpenCode, Claude Code, Codex).
-;; The repo moved to nottzaid/alcove, but its elisp symbols are still `alcove'.
 ;; Update with M-x package-vc-upgrade RET alcove.
 (use-package alcove
   :vc (:url "https://github.com/nottzaid/alcove" :rev :newest)
