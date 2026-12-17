@@ -81,6 +81,12 @@ alias jctl='journalctl -p 3 -xb'
 alias rip="expac --timefmt='%Y-%m-%d %T' '%l\t%n %v' | sort | tail -200 | nl"
 
 # Tool integrations.
+if [[ -n "${KITTY_INSTALLATION_DIR:-}" ]]; then
+    export KITTY_SHELL_INTEGRATION="enabled"
+    autoload -Uz -- "$KITTY_INSTALLATION_DIR/shell-integration/zsh/kitty-integration"
+    kitty-integration
+    unfunction kitty-integration
+fi
 (( $+commands[direnv] )) && eval "$(direnv hook zsh)"
 (( $+commands[fzf] )) && source <(fzf --zsh)
 [[ -r /usr/share/doc/pkgfile/command-not-found.zsh ]] && source /usr/share/doc/pkgfile/command-not-found.zsh

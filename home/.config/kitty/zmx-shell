@@ -1,10 +1,9 @@
 #!/bin/sh
-# Wrapper shell for Kitty panes: attaches each pane to a persistent zmx session
-# and records the pane->session mapping so zmx_watcher.py can reap explicit
-# Ctrl+b>x closes while keeping sessions alive on window close / detach.
+# Kitty pane shell. Under kitty-zmx (KITTY_ZMX_NONCE from the launcher or an
+# explicit KITTY_ZMX_SESSION from the shared layout), attach to the pane's zmx
+# session; zmx_sync.py computes the identical name from the pane's environment.
+# Any other Kitty instance gets a plain login shell.
 
-# If an inherited session SHELL no longer exists (e.g. after switching login
-# shell before re-login), resolve the user's current login shell from passwd.
 if [ -z "${SHELL:-}" ] || [ ! -x "${SHELL}" ]; then
     login_shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)"
     if [ -n "$login_shell" ] && [ -x "$login_shell" ]; then
@@ -14,18 +13,16 @@ if [ -z "${SHELL:-}" ] || [ ! -x "${SHELL}" ]; then
     fi
 fi
 
+session=""
 if [ -n "${KITTY_ZMX_SESSION:-}" ]; then
     session="$KITTY_ZMX_SESSION"
-    unset KITTY_ZMX_SESSION
-else
-    session="k-$(date +%s)-$$"
+elif [ -n "${KITTY_ZMX_NONCE:-}" ] && [ -n "${KITTY_WINDOW_ID:-}" ]; then
+    session="${KITTY_ZMX_PREFIX:-k-}${KITTY_ZMX_NONCE}-${KITTY_WINDOW_ID}"
 fi
 
-if [ -n "${KITTY_WINDOW_ID:-}" ] && [ -x /usr/bin/zmx ]; then
-    map_dir="${XDG_RUNTIME_DIR:-/tmp}/kitty-zmx-${PPID}"
-    mkdir -p "$map_dir"
-    printf '%s\n' "$session" > "${map_dir}/${KITTY_WINDOW_ID}"
-    exec /usr/bin/zmx attach "$session"
+if [ -n "$session" ] && [ -x /usr/bin/zmx ]; then
+    unset KITTY_ZMX_SESSION KITTY_ZMX_NONCE KITTY_ZMX_PREFIX
+    ZMX_NO_DETACH_KEY=1 exec /usr/bin/zmx attach "$session"
 fi
 
 exec "${SHELL:-/usr/bin/zsh}" -l
