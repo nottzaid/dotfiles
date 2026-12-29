@@ -1,0 +1,130 @@
+/* Romanticized i3bar ported directly from Noctalia config.toml + zaid/i3bar. */
+* {
+    font-family: "MesloLGM Nerd Font Mono", "Adwaita Mono", monospace;
+    font-size: 15px;
+    font-weight: 500;
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+window#waybar {
+    background-color: #131318;
+    color: #cdd6f4;
+}
+
+tooltip {
+    background-color: #1e1e2e;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 0;
+}
+
+#image,
+#image button,
+#image image {
+    padding: 0;
+    margin: 0;
+    border: none;
+    min-width: 0;
+    min-height: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+#window {
+    color: #a6adc8;
+    padding: 0 12px;
+}
+
+#mpris,
+#network,
+#temperature,
+#custom-gpu-temp,
+#memory,
+#wireplumber,
+#custom-tv,
+#clock,
+#tray,
+#custom-power {
+    padding: 0 10px;
+}
+
+/* Exact 1px x 14px #45475a vertical separator matching separator.luau */
+#custom-sep {
+    font-size: 1px;
+    color: transparent;
+    background-color: #45475a;
+    min-width: 1px;
+    padding: 0;
+    margin: 11px 2px;
+}
+
+#mpris {
+    color: #cdd6f4;
+}
+
+#network {
+    color: #a6e3a1;
+}
+
+#network.disconnected {
+    color: #f38ba8;
+}
+
+#temperature {
+    color: #f9e2af;
+}
+
+#temperature.critical {
+    color: #f38ba8;
+}
+
+#custom-gpu-temp {
+    color: #fab387;
+}
+
+#custom-gpu-temp.critical {
+    color: #f38ba8;
+}
+
+#memory {
+    color: #89dceb;
+}
+
+#wireplumber {
+    color: #cba6f7;
+}
+
+#wireplumber.muted {
+    color: #f38ba8;
+}
+
+#custom-tv.mirror,
+#custom-tv.extended {
+    color: #94e2d5;
+}
+
+#custom-tv.off {
+    color: #7f849c;
+}
+
+#custom-tv.none {
+    color: #6c7086;
+}
+
+#clock {
+    color: #cdd6f4;
+}
+
+#custom-power {
+    color: #f38ba8;
+    padding: 0 14px 0 8px;
+}
+
+#custom-power:hover,
+#wireplumber:hover {
+    background-color: #1e1e2e;
+}

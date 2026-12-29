@@ -1,0 +1,37 @@
+#!/bin/sh
+# Kitty pane shell. Under kitty-zmx (KITTY_ZMX_NONCE from the launcher or an
+# explicit KITTY_ZMX_SESSION from the shared layout), attach to the pane's zmx
+# session; zmx_sync.py computes the identical name from the pane's environment.
+# Any other Kitty instance gets a plain login shell.
+
+if [ -z "${SHELL:-}" ] || [ ! -x "${SHELL}" ]; then
+    login_shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)"
+    if [ -n "$login_shell" ] && [ -x "$login_shell" ]; then
+        export SHELL="$login_shell"
+    else
+        export SHELL="/usr/bin/zsh"
+    fi
+fi
+
+session=""
+if [ -n "${KITTY_ZMX_SESSION:-}" ]; then
+    session="$KITTY_ZMX_SESSION"
+elif [ -n "${KITTY_ZMX_NONCE:-}" ] && [ -n "${KITTY_WINDOW_ID:-}" ]; then
+    session="${KITTY_ZMX_PREFIX:-k-}${KITTY_ZMX_NONCE}-${KITTY_WINDOW_ID}"
+fi
+
+zmx_bin=""
+if [ -x /usr/bin/zmx ]; then
+    zmx_bin="/usr/bin/zmx"
+elif [ -x "$HOME/.local/bin/zmx" ]; then
+    zmx_bin="$HOME/.local/bin/zmx"
+else
+    zmx_bin="$(command -v zmx 2>/dev/null || true)"
+fi
+
+if [ -n "$session" ] && [ -n "$zmx_bin" ] && [ -x "$zmx_bin" ]; then
+    unset KITTY_ZMX_SESSION KITTY_ZMX_NONCE KITTY_ZMX_PREFIX
+    ZMX_NO_DETACH_KEY=1 exec "$zmx_bin" attach "$session"
+fi
+
+exec "${SHELL:-/usr/bin/zsh}" -l

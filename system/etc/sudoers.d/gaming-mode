@@ -1,0 +1,3 @@
+# gaming-mode (home/.local/bin/gaming-mode) manages kernel gaming levers and
+# MADV_PAGEOUT of the caller's own frozen desktop processes via this helper alone.
+%wheel ALL=(root) NOPASSWD: /usr/local/libexec/gaming-mode-helper
