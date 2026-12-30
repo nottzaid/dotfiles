@@ -1,128 +1,66 @@
-{
-    "layer": "top",
-    "position": "bottom",
-    "height": 36,
-    "spacing": 0,
-
-    "modules-left": [
-        "image#niri-map",
-        "niri/window"
-    ],
-    "modules-center": [],
-    "modules-right": [
-        "mpris",
-        "network",
-        "custom/sep#1",
-        "temperature",
-        "custom/sep#2",
-        "custom/gpu-temp",
-        "custom/sep#3",
-        "memory",
-        "custom/sep#4",
-        "wireplumber",
-        "custom/sep#5",
-        "custom/tv",
-        "custom/sep#6",
-        "clock",
-        "tray",
-        "custom/power"
-    ],
-
-    "image#niri-map": {
-        "multiple": true,
-        "exec": "/home/zaid/.local/bin/niri-bar-map --render",
-        "size": 36,
-        "signal": 8,
-        "on-scroll-up": "niri msg action focus-workspace-up",
-        "on-scroll-down": "niri msg action focus-workspace-down"
+[
+    {
+        "output": "HDMI-A-1",
+        "layer": "top",
+        "position": "bottom",
+        "height": 36,
+        "spacing": 0,
+        "include": ["/home/zaid/.config/waybar/modules.jsonc"],
+        "modules-left": ["cffi/niri-map", "niri/window"],
+        "modules-center": [],
+        "modules-right": [
+            "mpris",
+            "network",
+            "custom/sep#1",
+            "temperature",
+            "custom/sep#2",
+            "custom/gpu-temp",
+            "custom/sep#3",
+            "memory",
+            "custom/sep#4",
+            "wireplumber",
+            "custom/sep#5",
+            "custom/tv",
+            "custom/sep#6",
+            "clock",
+            "tray",
+            "custom/power"
+        ],
+        "cffi/niri-map": {
+            "module_path": "/home/zaid/.config/waybar/niri-map.so",
+            "output": "HDMI-A-1"
+        }
     },
-
-    "niri/window": {
-        "format": "{title}",
-        "max-length": 60,
-        "separate-outputs": true
-    },
-
-    "mpris": {
-        "format": "{player_icon} {title}",
-        "format-paused": "{status_icon} {title}",
-        "player-icons": {
-            "default": "󰎆"
-        },
-        "status-icons": {
-            "paused": "󰏤"
-        },
-        "max-length": 30
-    },
-
-    "network": {
-        "format-wifi": "󰖩 {essid}",
-        "format-ethernet": "󰈀 {ifname}",
-        "format-disconnected": "󰖪 off",
-        "tooltip-format-wifi": "{essid} ({signalStrength}%)\n{ipaddr}",
-        "tooltip-format-ethernet": "{ifname}\n{ipaddr}",
-        "tooltip-format-disconnected": "Disconnected"
-    },
-
-    "temperature": {
-        "hwmon-path": "/sys/class/hwmon/hwmon2/temp1_input",
-        "critical-threshold": 80,
-        "format": " {temperatureC}°C",
-        "format-critical": " {temperatureC}°C",
-        "tooltip-format": "CPU {temperatureC}°C"
-    },
-
-    "custom/gpu-temp": {
-        "exec": "t=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null || echo ''); [ -n \"$t\" ] && printf '{\"text\":\"󰢮 %s°C\",\"tooltip\":\"GPU %s°C\",\"class\":\"%s\"}\\n' \"$t\" \"$t\" \"$([ \"$t\" -ge 80 ] && echo critical || echo ok)\"",
-        "return-type": "json",
-        "interval": 2
-    },
-
-    "memory": {
-        "interval": 2,
-        "format": " {used:0.1f}G",
-        "tooltip-format": "RAM {used:0.1f} / {total:0.1f} GiB ({percentage}%)"
-    },
-
-    "wireplumber": {
-        "format": "{icon} {volume}%",
-        "format-muted": "󰝟 mute",
-        "format-icons": ["󰕿", "󰖀", "󰕾"],
-        "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
-        "on-scroll-up": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05+ -l 1.0",
-        "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05-",
-        "tooltip-format": "{node_name}: {volume}%"
-    },
-
-    "clock": {
-        "format": "{:%a %d %b  %H:%M}",
-        "tooltip-format": "<big>{:%a %d %b %Y}</big>\n<tt>{calendar}</tt>"
-    },
-
-    "tray": {
-        "icon-size": 18,
-        "spacing": 8
-    },
-
-    "custom/power": {
-        "format": "⏻",
-        "tooltip-format": "Session menu",
-        "on-click": "choice=$(printf 'Lock\nLogout\nSuspend\nReboot\nShutdown' | fuzzel --dmenu -p 'Power: '); case \"$choice\" in Lock) swaylock ;; Logout) niri msg action quit --skip-confirmation ;; Suspend) systemctl suspend ;; Reboot) systemctl reboot ;; Shutdown) systemctl poweroff ;; esac"
-    },
-
-    "custom/tv": {
-        "exec": "/home/zaid/.local/bin/display-mode waybar",
-        "return-type": "json",
-        "interval": 5,
-        "signal": 9,
-        "on-click": "/home/zaid/.local/bin/display-mode link",
-        "on-click-right": "/home/zaid/.local/bin/display-mode toggle"
-    },
-
-    "custom/sep#1": { "format": " ", "tooltip": false },
-    "custom/sep#2": { "format": " ", "tooltip": false },
-    "custom/sep#3": { "format": " ", "tooltip": false },
-    "custom/sep#4": { "format": " ", "tooltip": false },
-    "custom/sep#5": { "format": " ", "tooltip": false },
-    "custom/sep#6": { "format": " ", "tooltip": false }
-}
+    {
+        "output": "HDMI-A-2",
+        "layer": "top",
+        "position": "bottom",
+        "height": 36,
+        "spacing": 0,
+        "include": ["/home/zaid/.config/waybar/modules.jsonc"],
+        "modules-left": ["cffi/niri-map", "niri/window"],
+        "modules-center": [],
+        "modules-right": [
+            "mpris",
+            "network",
+            "custom/sep#1",
+            "temperature",
+            "custom/sep#2",
+            "custom/gpu-temp",
+            "custom/sep#3",
+            "memory",
+            "custom/sep#4",
+            "wireplumber",
+            "custom/sep#5",
+            "custom/tv",
+            "custom/sep#6",
+            "clock",
+            "tray",
+            "custom/power"
+        ],
+        "cffi/niri-map": {
+            "module_path": "/home/zaid/.config/waybar/niri-map.so",
+            "output": "HDMI-A-2"
+        }
+    }
+]

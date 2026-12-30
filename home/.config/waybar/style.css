@@ -22,16 +22,9 @@ tooltip {
     border-radius: 0;
 }
 
-#image,
-#image button,
-#image image {
+#cffi-niri-map {
     padding: 0;
     margin: 0;
-    border: none;
-    min-width: 0;
-    min-height: 0;
-    background: transparent;
-    box-shadow: none;
 }
 
 #window {

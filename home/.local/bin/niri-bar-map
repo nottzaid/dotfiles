@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Render Option D (vertical row rail + active-row filmstrip) as seamless
-1:1 pixel-crisp 36px tiles for Waybar's `image` module (`multiple: true`).
+"""Low-latency Option D renderer (vertical row rail + proportional active-row strip).
+
+Uses direct NIRI_SOCKET Unix IPC (no `niri msg` subprocesses) and caches PNGs
+plus Waybar stdout payloads (`rail.txt`, `strip.json`) under
+`$XDG_RUNTIME_DIR/niri-map/<output>/`, so Waybar only runs `cat` on SIGRTMIN+8.
 
 Modes:
-  --render   Render tile PNGs and print JSON array for Waybar `image` module.
-  --watch    Listen to `niri msg -j event-stream`, re-render on changes, and
-             signal Waybar (SIGRTMIN+8). Zero polling.
+  --watch         Resident event-stream daemon (0% idle CPU, ~1ms updates).
+  --render-rail   One-shot cold-start fallback for Waybar `image#niri-rail`.
+  --render-strip  One-shot cold-start fallback for Waybar `image#niri-strip`.
 """
 
+import glob
+import io
 import json
 import os
-import shutil
 import signal
+import socket
 import subprocess
 import sys
+import time
 from collections import defaultdict
 
 import cairo
@@ -21,11 +27,6 @@ import cairo
 BAR_H = 36
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 BASE_OUT_DIR = os.path.join(RUNTIME_DIR, "niri-map")
-
-
-def out_dir() -> str:
-    name = os.environ.get("WAYBAR_OUTPUT_NAME") or "default"
-    return os.path.join(BASE_OUT_DIR, name)
 
 # Palette from zaid/i3bar workspaces.luau + Catppuccin Mocha
 I3_BG = (0x28 / 255, 0x55 / 255, 0x77 / 255)
@@ -54,19 +55,57 @@ EVENT_TRIGGERS = {
     "WindowLayoutsChanged",
 }
 
+_FILE_CACHE: dict[str, bytes] = {}
+_CLK = os.sysconf("SC_CLK_TCK")
+_WAYBAR_PIDS: list[int] = []
+_WAYBAR_CHECK_AT = 0.0
 
-def niri_json(*args: str):
-    out = subprocess.check_output(["niri", "msg", "-j", *args], text=True)
-    return json.loads(out)
+
+def find_socket() -> str:
+    sock = os.environ.get("NIRI_SOCKET")
+    if sock and os.path.exists(sock):
+        return sock
+    matches = sorted(glob.glob(os.path.join(RUNTIME_DIR, "niri.*.sock")))
+    if not matches:
+        raise FileNotFoundError("No Niri socket found")
+    return matches[-1]
 
 
-def save_png(surface: cairo.ImageSurface, name: str) -> str:
-    d = out_dir()
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, name)
+def niri_query(sock_path: str, cmd: str):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.sendall((json.dumps(cmd) + "\n").encode())
+        buf = bytearray()
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl])
+                break
+            buf.extend(chunk)
+    resp = json.loads(buf)
+    return resp["Ok"][cmd]
+
+
+def write_if_changed(path: str, data: bytes) -> bool:
+    if _FILE_CACHE.get(path) == data:
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
-    surface.write_to_png(tmp)
+    with open(tmp, "wb") as f:
+        f.write(data)
     os.replace(tmp, path)
+    _FILE_CACHE[path] = data
+    return True
+
+
+def save_png(surface: cairo.ImageSurface, out_dir: str, name: str) -> str:
+    path = os.path.join(out_dir, name)
+    bio = io.BytesIO()
+    surface.write_to_png(bio)
+    write_if_changed(path, bio.getvalue())
     return path
 
 
@@ -91,14 +130,19 @@ def fill_box_bg(ctx: cairo.Context, w: int, bg, bd, left_edge: bool, right_edge:
     ctx.fill()
 
 
-def render_tiles() -> list[dict]:
-    workspaces = niri_json("workspaces")
-    windows = niri_json("windows")
-    outputs = niri_json("outputs")
-    output_filter = os.environ.get("WAYBAR_OUTPUT_NAME")
-    if output_filter:
-        workspaces = [w for w in workspaces if w.get("output") == output_filter]
-    workspaces = sorted(workspaces, key=lambda w: w.get("idx", 0))
+def render_output(
+    out_name: str,
+    workspaces: list[dict],
+    windows: list[dict],
+    outputs: dict,
+) -> tuple[bool, bool]:
+    out_dir = os.path.join(BASE_OUT_DIR, out_name)
+    os.makedirs(out_dir, exist_ok=True)
+
+    ws_list = sorted(
+        (w for w in workspaces if w.get("output") == out_name),
+        key=lambda w: w.get("idx", 0),
+    )
 
     by_ws_cols: dict[int, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
     by_ws_float: dict[int, list[dict]] = defaultdict(list)
@@ -114,9 +158,9 @@ def render_tiles() -> list[dict]:
         col = pos[0] if pos else 999
         by_ws_cols[ws_id][col].append(win)
 
-    active_ws = next((w for w in workspaces if w.get("is_focused")), None)
+    active_ws = next((w for w in ws_list if w.get("is_active")), None)
     if active_ws is None:
-        active_ws = next((w for w in workspaces if w.get("is_active")), None)
+        active_ws = next((w for w in ws_list if w.get("is_focused")), None)
 
     active_cols = by_ws_cols.get(active_ws["id"], {}) if active_ws else {}
     active_floats = by_ws_float.get(active_ws["id"], []) if active_ws else []
@@ -129,9 +173,9 @@ def render_tiles() -> list[dict]:
         )
         sorted_cols.append(stack)
 
-    # Full workspace summary tooltip for the tick rail
+    # Tooltip
     tip_lines: list[str] = []
-    for ws in workspaces:
+    for ws in ws_list:
         ws_id = ws["id"]
         idx = ws.get("idx", "?")
         name = ws.get("name")
@@ -152,12 +196,10 @@ def render_tiles() -> list[dict]:
                 tip_lines.append(f"  float: {fname}{' *' if fw.get('is_focused') else ''}")
     rail_tip = "\n".join(tip_lines)
 
-    entries: list[dict] = []
-
     # 1. Vertical workspace tick rail (32 x 36)
     rail_w = 32
     surf, ctx = new_tile(rail_w)
-    n_ws = len(workspaces)
+    n_ws = len(ws_list)
     if n_ws > 0:
         avail_h = BAR_H - 10
         tick_h, tick_g = 4, 2
@@ -167,7 +209,7 @@ def render_tiles() -> list[dict]:
                 tick_g -= 1
         rail_h = n_ws * tick_h + (n_ws - 1) * tick_g
         ry = (BAR_H - rail_h) // 2
-        for ws in workspaces:
+        for ws in ws_list:
             ws_id = ws["id"]
             is_act = active_ws is not None and ws_id == active_ws["id"]
             occupied = bool(by_ws_cols.get(ws_id) or by_ws_float.get(ws_id))
@@ -184,14 +226,13 @@ def render_tiles() -> list[dict]:
             ctx.rectangle(10, ry, tw, tick_h)
             ctx.fill()
             ry += tick_h + tick_g
-    entries.append({
-        "path": save_png(surf, "rail.png"),
-        "marker": "rail",
-        "tooltip": rail_tip,
-        "on-click": "niri msg action toggle-overview",
-    })
+    rail_path = save_png(surf, out_dir, "rail.png")
+    rail_txt = (rail_path + "\n" + rail_tip + "\n").encode()
+    rail_changed = write_if_changed(os.path.join(out_dir, "rail.txt"), rail_txt)
 
-    # 2. Active-row filmstrip box tiles (every tile <= 36px wide, exact 36px tall)
+    # 2. Active-row proportional filmstrip tiles (every tile <= 36px wide)
+    entries: list[dict] = []
+    strip_changed = False
     is_ws_urgent = bool(active_ws and active_ws.get("is_urgent"))
     bg = URGENT if is_ws_urgent else (EMP_BG if not sorted_cols and not active_floats else I3_BG)
     bd = URGENT if is_ws_urgent else (EMP_BORDER if not sorted_cols and not active_floats else I3_BORDER)
@@ -204,191 +245,272 @@ def render_tiles() -> list[dict]:
         ctx.rectangle(w // 2 - 2, BAR_H // 2 - 2, 4, 4)
         ctx.fill()
         entries.append({
-            "path": save_png(surf, "empty.png"),
+            "path": save_png(surf, out_dir, "empty.png"),
             "marker": "empty",
             "tooltip": rail_tip,
             "on-click": "niri msg action toggle-overview",
         })
-        return entries
-
-    # Left cap (10px padding + 1px left border)
-    surf, ctx = new_tile(10)
-    fill_box_bg(ctx, 10, bg, bd, left_edge=True, right_edge=False)
-    entries.append({
-        "path": save_png(surf, "cap-l.png"),
-        "marker": "cap",
-        "tooltip": rail_tip,
-        "on-click": "niri msg action toggle-overview",
-    })
-
-    # Logical width of active output so column blocks reflect real proportions.
-    # Full screen (1.0) maps to 28px wide x 16px tall (~1.75:1, matching 16:9).
-    full_w_px = 28
-    col_gap = 4
-    top_y = 10
-    inner_h = BAR_H - top_y * 2  # 16px
-    out_w = 1920.0
-    if active_ws:
-        out_info = outputs.get(active_ws.get("output") or "") or {}
-        logical = out_info.get("logical") or {}
-        if logical.get("width"):
-            out_w = float(logical["width"])
-
-    for idx, stack in enumerate(sorted_cols):
-        raw_w = max(
-            float(((w.get("layout") or {}).get("tile_size") or [0])[0] or 0)
-            for w in stack
-        )
-        if raw_w > 0:
-            col_w = max(6, min(30, round(full_w_px * (raw_w / out_w))))
-        else:
-            col_w = 16
-
-        # Keep every tile <= 36px wide for Waybar's 1:1 image module rendering.
-        tw = col_w + (col_gap if idx < len(sorted_cols) - 1 else 0)
-        surf, ctx = new_tile(tw)
-        fill_box_bg(ctx, tw, bg, bd, left_edge=False, right_edge=False)
-
-        n = len(stack)
-        sub_gap = 2
-        while n > 1 and (inner_h - (n - 1) * sub_gap) < n * 2:
-            if sub_gap > 1:
-                sub_gap -= 1
-            else:
-                break
-        avail_h = max(n, inner_h - (n - 1) * sub_gap)
-
-        raw_hs = [
-            max(1.0, float(((w.get("layout") or {}).get("tile_size") or [0, 1])[1] or 1))
-            for w in stack
-        ]
-        total_raw_h = sum(raw_hs)
-        heights = [max(2, round(avail_h * (rh / total_raw_h))) for rh in raw_hs]
-        # Adjust rounding residual on the tallest window so total equals avail_h exactly.
-        diff = avail_h - sum(heights)
-        if diff != 0:
-            tallest = max(range(n), key=lambda i: heights[i])
-            heights[tallest] = max(1, heights[tallest] + diff)
-
-        sy = top_y
-        for win, sh in zip(stack, heights):
-            if win.get("is_urgent"):
-                color = URGENT
-            elif win.get("is_focused") or (
-                active_ws is not None and win["id"] == active_ws.get("active_window_id")
-            ):
-                color = WHITE
-            else:
-                color = IDLE_COL
-            ctx.set_source_rgb(*color)
-            ctx.rectangle(0, sy, col_w, sh)
-            ctx.fill()
-            sy += sh + sub_gap
-
-        target = next((w for w in stack if w.get("is_focused")), stack[0])
-        names = "\n".join((w.get("app_id") or w.get("title") or "?") for w in stack)
+    else:
+        surf, ctx = new_tile(10)
+        fill_box_bg(ctx, 10, bg, bd, left_edge=True, right_edge=False)
         entries.append({
-            "path": save_png(surf, f"col-{idx}.png"),
-            "marker": "col",
-            "tooltip": names,
-            "on-click": f"niri msg action focus-window --id {target['id']}",
+            "path": save_png(surf, out_dir, "cap-l.png"),
+            "marker": "cap",
+            "tooltip": rail_tip,
+            "on-click": "niri msg action toggle-overview",
         })
 
-    if active_floats:
-        # Small spacer before floating diamonds
-        if sorted_cols:
-            surf, ctx = new_tile(8)
-            fill_box_bg(ctx, 8, bg, bd, left_edge=False, right_edge=False)
-            entries.append({"path": save_png(surf, "fsep.png"), "marker": "cap", "tooltip": ""})
-        for idx, fwin in enumerate(active_floats):
-            fw = 8 + (5 if idx < len(active_floats) - 1 else 0)
-            surf, ctx = new_tile(fw)
-            fill_box_bg(ctx, fw, bg, bd, left_edge=False, right_edge=False)
-            ctx.set_antialias(cairo.ANTIALIAS_DEFAULT)
-            cy = BAR_H / 2.0
-            r = 4.0
-            fx = 4.0
-            color = URGENT if fwin.get("is_urgent") else (WHITE if fwin.get("is_focused") else FLOAT_IDLE)
-            ctx.set_source_rgb(*color)
-            ctx.move_to(fx, cy - r)
-            ctx.line_to(fx + r, cy)
-            ctx.line_to(fx, cy + r)
-            ctx.line_to(fx - r, cy)
-            ctx.close_path()
-            ctx.fill()
+        full_w_px = 28
+        col_gap = 4
+        top_y = 10
+        inner_h = BAR_H - top_y * 2
+        logical = (outputs.get(out_name) or {}).get("logical") or {}
+        out_w = float(logical.get("width") or 1920.0)
+
+        for idx, stack in enumerate(sorted_cols):
+            raw_w = max(
+                float(((w.get("layout") or {}).get("tile_size") or [0])[0] or 0)
+                for w in stack
+            )
+            col_w = max(6, min(30, round(full_w_px * (raw_w / out_w)))) if raw_w > 0 else 16
+            tw = col_w + (col_gap if idx < len(sorted_cols) - 1 else 0)
+            surf, ctx = new_tile(tw)
+            fill_box_bg(ctx, tw, bg, bd, left_edge=False, right_edge=False)
+
+            n = len(stack)
+            sub_gap = 2
+            while n > 1 and (inner_h - (n - 1) * sub_gap) < n * 2 and sub_gap > 1:
+                sub_gap -= 1
+            avail_h = max(n, inner_h - (n - 1) * sub_gap)
+            raw_hs = [
+                max(1.0, float(((w.get("layout") or {}).get("tile_size") or [0, 1])[1] or 1))
+                for w in stack
+            ]
+            total_raw_h = sum(raw_hs)
+            heights = [max(2, round(avail_h * (rh / total_raw_h))) for rh in raw_hs]
+            diff = avail_h - sum(heights)
+            if diff != 0:
+                tallest = max(range(n), key=lambda i: heights[i])
+                heights[tallest] = max(1, heights[tallest] + diff)
+
+            sy = top_y
+            for win, sh in zip(stack, heights):
+                if win.get("is_urgent"):
+                    color = URGENT
+                elif win.get("is_focused") or (
+                    active_ws is not None and win["id"] == active_ws.get("active_window_id")
+                ):
+                    color = WHITE
+                else:
+                    color = IDLE_COL
+                ctx.set_source_rgb(*color)
+                ctx.rectangle(0, sy, col_w, sh)
+                ctx.fill()
+                sy += sh + sub_gap
+
+            target = next((w for w in stack if w.get("is_focused")), stack[0])
+            names = "\n".join((w.get("app_id") or w.get("title") or "?") for w in stack)
             entries.append({
-                "path": save_png(surf, f"float-{idx}.png"),
-                "marker": "float",
-                "tooltip": f"float: {fwin.get('app_id') or fwin.get('title') or '?'}",
-                "on-click": f"niri msg action focus-window --id {fwin['id']}",
+                "path": save_png(surf, out_dir, f"col-{idx}.png"),
+                "marker": "col",
+                "tooltip": names,
+                "on-click": f"niri msg action focus-window --id {target['id']}",
             })
 
-    # Right cap (10px padding + 1px right border)
-    surf, ctx = new_tile(10)
-    fill_box_bg(ctx, 10, bg, bd, left_edge=False, right_edge=True)
-    entries.append({
-        "path": save_png(surf, "cap-r.png"),
-        "marker": "cap",
-        "tooltip": rail_tip,
-        "on-click": "niri msg action toggle-overview",
-    })
+        if active_floats:
+            if sorted_cols:
+                surf, ctx = new_tile(8)
+                fill_box_bg(ctx, 8, bg, bd, left_edge=False, right_edge=False)
+                entries.append({"path": save_png(surf, out_dir, "fsep.png"), "marker": "cap", "tooltip": ""})
+            for idx, fwin in enumerate(active_floats):
+                fw = 8 + (5 if idx < len(active_floats) - 1 else 0)
+                surf, ctx = new_tile(fw)
+                fill_box_bg(ctx, fw, bg, bd, left_edge=False, right_edge=False)
+                ctx.set_antialias(cairo.ANTIALIAS_DEFAULT)
+                cy = BAR_H / 2.0
+                r = 4.0
+                fx = 4.0
+                color = URGENT if fwin.get("is_urgent") else (WHITE if fwin.get("is_focused") else FLOAT_IDLE)
+                ctx.set_source_rgb(*color)
+                ctx.move_to(fx, cy - r)
+                ctx.line_to(fx + r, cy)
+                ctx.line_to(fx, cy + r)
+                ctx.line_to(fx - r, cy)
+                ctx.close_path()
+                ctx.fill()
+                entries.append({
+                    "path": save_png(surf, out_dir, f"float-{idx}.png"),
+                    "marker": "float",
+                    "tooltip": f"float: {fwin.get('app_id') or fwin.get('title') or '?'}",
+                    "on-click": f"niri msg action focus-window --id {fwin['id']}",
+                })
 
-    return entries
+        surf, ctx = new_tile(10)
+        fill_box_bg(ctx, 10, bg, bd, left_edge=False, right_edge=True)
+        entries.append({
+            "path": save_png(surf, out_dir, "cap-r.png"),
+            "marker": "cap",
+            "tooltip": rail_tip,
+            "on-click": "niri msg action toggle-overview",
+        })
+
+    strip_data = (json.dumps(entries) + "\n").encode()
+    strip_changed = write_if_changed(os.path.join(out_dir, "strip.json"), strip_data)
+    return rail_changed, strip_changed
 
 
-def signal_waybar():
-    # Only signal Waybar instances that have finished starting up (>1.5s old),
-    # because the default Linux disposition for SIGRTMIN+8 before Waybar
-    # installs its handler is terminate.
+def refresh_waybar_pids() -> list[int]:
+    global _WAYBAR_PIDS, _WAYBAR_CHECK_AT
+    now = time.monotonic()
+    if _WAYBAR_PIDS and now - _WAYBAR_CHECK_AT < 2.0:
+        return _WAYBAR_PIDS
+    _WAYBAR_CHECK_AT = now
     try:
-        pids = subprocess.check_output(["pgrep", "-x", "waybar"], text=True).split()
+        raw = subprocess.check_output(["pgrep", "-x", "waybar"], text=True).split()
     except subprocess.CalledProcessError:
-        return
-    clk = os.sysconf("SC_CLK_TCK")
+        _WAYBAR_PIDS = []
+        return _WAYBAR_PIDS
     with open("/proc/uptime") as f:
         uptime = float(f.read().split()[0])
-    for pid in pids:
+    ready: list[int] = []
+    for p in raw:
         try:
-            with open(f"/proc/{pid}/stat") as f:
+            with open(f"/proc/{p}/stat") as f:
                 fields = f.read().rsplit(")", 1)[1].split()
-            starttime = int(fields[19]) / clk
-            if uptime - starttime >= 1.5:
-                os.kill(int(pid), signal.SIGRTMIN + 8)
+            if uptime - int(fields[19]) / _CLK >= 1.5:
+                ready.append(int(p))
         except (OSError, ValueError, IndexError):
             continue
+    _WAYBAR_PIDS = ready
+    return ready
+
+
+def signal_waybar(sig: int):
+    global _WAYBAR_CHECK_AT
+    pids = refresh_waybar_pids()
+    alive: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            alive.append(pid)
+        except ProcessLookupError:
+            _WAYBAR_CHECK_AT = 0.0
+    if len(alive) != len(pids):
+        _WAYBAR_PIDS[:] = alive
+
+
+def render_all(workspaces: list[dict], windows: list[dict], outputs: dict, notify: bool = True):
+    rail_dirty = False
+    strip_dirty = False
+    for out_name in sorted(outputs.keys()):
+        r, s = render_output(out_name, workspaces, windows, outputs)
+        rail_dirty = rail_dirty or r
+        strip_dirty = strip_dirty or s
+    if notify:
+        # Always signal strip when PNG contents changed (Waybar caches paths unless signaled).
+        signal_waybar(signal.SIGRTMIN + 8)
 
 
 def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else "--render"
-    if mode == "--render":
-        entries = render_tiles()
-        sys.stdout.write(json.dumps(entries) + "\n")
-        sys.stdout.flush()
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--watch"
+    sock_path = find_socket()
+
+    if mode in ("--render-rail", "--render-strip"):
+        out_name = os.environ.get("WAYBAR_OUTPUT_NAME")
+        workspaces = niri_query(sock_path, "Workspaces")
+        windows = niri_query(sock_path, "Windows")
+        outputs = niri_query(sock_path, "Outputs")
+        if not out_name:
+            out_name = next(iter(outputs.keys()), "default")
+        render_output(out_name, workspaces, windows, outputs)
+        fname = "rail.txt" if mode == "--render-rail" else "strip.json"
+        with open(os.path.join(BASE_OUT_DIR, out_name, fname), "rb") as f:
+            sys.stdout.buffer.write(f.read())
+            sys.stdout.buffer.flush()
         return
 
-    if mode == "--watch":
-        if os.path.isdir(BASE_OUT_DIR):
-            shutil.rmtree(BASE_OUT_DIR, ignore_errors=True)
-        proc = subprocess.Popen(
-            ["niri", "msg", "-j", "event-stream"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if any(k in EVENT_TRIGGERS for k in event):
-                    signal_waybar()
-        finally:
-            proc.terminate()
+    # Resident --watch mode
+    outputs = niri_query(sock_path, "Outputs")
+    workspaces = niri_query(sock_path, "Workspaces")
+    windows = niri_query(sock_path, "Windows")
+    render_all(workspaces, windows, outputs, notify=True)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.sendall(b'"EventStream"\n')
+        f = s.makefile("r", encoding="utf-8", buffering=1)
+        # Skip initial {"Ok":"Handled"} reply
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "Ok" in ev:
+                continue
+
+            # Fast in-memory updates for hot events; full socket re-sync for structural ones.
+            if "WindowFocusChanged" in ev:
+                fid = ev["WindowFocusChanged"].get("id")
+                for w in windows:
+                    is_f = (w["id"] == fid)
+                    w["is_focused"] = is_f
+                    if is_f:
+                        for ws in workspaces:
+                            if ws["id"] == w.get("workspace_id"):
+                                ws["active_window_id"] = fid
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WorkspaceActivated" in ev:
+                info = ev["WorkspaceActivated"]
+                wid = info.get("id")
+                focused = bool(info.get("focused"))
+                target_out = next((ws.get("output") for ws in workspaces if ws["id"] == wid), None)
+                for ws in workspaces:
+                    if ws.get("output") == target_out:
+                        ws["is_active"] = (ws["id"] == wid)
+                    if focused:
+                        ws["is_focused"] = (ws["id"] == wid)
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WorkspaceActiveWindowChanged" in ev:
+                info = ev["WorkspaceActiveWindowChanged"]
+                for ws in workspaces:
+                    if ws["id"] == info.get("workspace_id"):
+                        ws["active_window_id"] = info.get("active_window_id")
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WorkspacesChanged" in ev:
+                workspaces = ev["WorkspacesChanged"]["workspaces"]
+                outputs = niri_query(sock_path, "Outputs")
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WindowsChanged" in ev:
+                windows = ev["WindowsChanged"]["windows"]
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WindowOpenedOrChanged" in ev:
+                nw = ev["WindowOpenedOrChanged"]["window"]
+                replaced = False
+                for i, w in enumerate(windows):
+                    if w["id"] == nw["id"]:
+                        windows[i] = nw
+                        replaced = True
+                        break
+                if not replaced:
+                    windows.append(nw)
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WindowClosed" in ev:
+                cid = ev["WindowClosed"]["id"]
+                windows = [w for w in windows if w["id"] != cid]
+                render_all(workspaces, windows, outputs, notify=True)
+            elif "WindowLayoutsChanged" in ev:
+                changes = dict(ev["WindowLayoutsChanged"]["changes"])
+                for w in windows:
+                    if w["id"] in changes:
+                        w["layout"] = changes[w["id"]]
+                render_all(workspaces, windows, outputs, notify=True)
+            elif any(k in EVENT_TRIGGERS for k in ev):
+                workspaces = niri_query(sock_path, "Workspaces")
+                windows = niri_query(sock_path, "Windows")
+                render_all(workspaces, windows, outputs, notify=True)
 
 
 if __name__ == "__main__":

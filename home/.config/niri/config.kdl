@@ -278,7 +278,6 @@ layout {
 
 // This line starts waybar, a commonly used bar for Wayland compositors.
 spawn-at-startup "waybar"
-spawn-at-startup "/home/zaid/.local/bin/niri-bar-map" "--watch"
 spawn-at-startup "fnott"
 spawn-at-startup "swaybg" "-i" "/home/zaid/wallhaven-j59725.jpg" "-m" "fill"
 spawn-at-startup "wl-paste" "--type" "text" "--watch" "cliphist" "store"
