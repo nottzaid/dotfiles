@@ -51,8 +51,8 @@ const size_t wbcffi_version = 2;
 #define BAR_H      36
 #define RAIL_LEFT  10
 #define RAIL_MAX_W 12
-#define RAIL_GAP   10
-#define STRIP_X    (RAIL_LEFT + RAIL_MAX_W + RAIL_GAP) /* 32 */
+#define RAIL_GAP   14
+#define STRIP_X    (RAIL_LEFT + RAIL_MAX_W + RAIL_GAP) /* 36 */
 #define COL_GAP    3
 #define COL_RADIUS 2.0
 #define COL_BORDER 1.0
