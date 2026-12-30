@@ -51,6 +51,8 @@ const size_t wbcffi_version = 2;
 #define BAR_H      36
 #define RAIL_LEFT  10
 #define RAIL_MAX_W 12
+#define RAIL_PAD   10
+#define RAIL_W     (RAIL_LEFT + RAIL_MAX_W + RAIL_PAD) /* 32 */
 #define RAIL_GAP   14
 #define STRIP_X    (RAIL_LEFT + RAIL_MAX_W + RAIL_GAP) /* 36 */
 #define COL_GAP    3
@@ -568,7 +570,7 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data) {
     /* 1. Rail hover backdrop */
     if (st->hover_rail) {
         cairo_set_source_rgb(cr, C_RAIL_HOVER[0], C_RAIL_HOVER[1], C_RAIL_HOVER[2]);
-        cairo_rectangle(cr, 0, 0, STRIP_X, BAR_H);
+        cairo_rectangle(cr, 0, 0, RAIL_W, BAR_H);
         cairo_fill(cr);
     }
 
